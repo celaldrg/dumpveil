@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-targets
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.80
+      - run: cargo test
+
+  roundtrip:
+    name: round trip on real PostgreSQL, MySQL and SQLite
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      MYSQL_PWD: root
+      DUMPVEIL_KEY: ci-roundtrip-key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: PostgreSQL
+        run: |
+          set -euo pipefail
+          B=target/release/dumpveil
+          T="customers addresses products orders payments support_tickets users sessions"
+          createdb orig; createdb safe; createdb safe2
+          psql -v ON_ERROR_STOP=1 -q -d orig -f examples/shop.pg.sql
+          $B run examples/shop.pg.sql --auto -o /tmp/safe.pg.sql
+          psql -v ON_ERROR_STOP=1 -q -d safe -f /tmp/safe.pg.sql
+          for t in $T; do
+            a=$(psql -tAq -d orig -c "select count(*) from public.$t"); b=$(psql -tAq -d safe -c "select count(*) from public.$t")
+            echo "$t: $a -> $b"; test "$a" = "$b"
+          done
+          q="select count(*) from orders o join customers c on c.id = o.customer_id where o.contact_email = c.email"
+          a=$(psql -tAq -d orig -c "$q"); b=$(psql -tAq -d safe -c "$q"); echo "email joins: $a -> $b"; test "$a" = "$b"
+          q="select count(*) from users u join customers c on c.id = u.id where u.email = c.email"
+          a=$(psql -tAq -d orig -c "$q"); b=$(psql -tAq -d safe -c "$q"); echo "user joins: $a -> $b"; test "$a" = "$b"
+          echo "--- real pg_dump output"
+          pg_dump --version
+          pg_dump --no-owner -d orig > /tmp/real.sql
+          pg_dump --no-owner --column-inserts -d orig > /tmp/real-inserts.sql
+          if $B verify /tmp/real.sql > /dev/null; then echo "verify should fail on the original"; exit 1; fi
+          $B run /tmp/real.sql --auto -o /tmp/real-safe.sql
+          $B verify /tmp/real-safe.sql
+          $B run /tmp/real-inserts.sql --auto -o /tmp/real-inserts-safe.sql
+          $B verify /tmp/real-inserts-safe.sql
+          psql -v ON_ERROR_STOP=1 -q -d safe2 -f /tmp/real-inserts-safe.sql
+          test "$(psql -tAq -d safe2 -c 'select count(*) from public.orders')" = "$(psql -tAq -d orig -c 'select count(*) from public.orders')"
+      - name: MySQL
+        run: |
+          set -euo pipefail
+          B=target/release/dumpveil
+          M="mysql -h 127.0.0.1 -uroot"
+          $M -e "create database orig; create database safe; create database safe2"
+          $M orig < examples/shop.mysql.sql
+          $B run examples/shop.mysql.sql --auto -o /tmp/safe.mysql.sql
+          $M safe < /tmp/safe.mysql.sql
+          for t in customers addresses products orders payments support_tickets users sessions; do
+            a=$($M -N -e "select count(*) from orig.$t"); b=$($M -N -e "select count(*) from safe.$t")
+            echo "$t: $a -> $b"; test "$a" = "$b"
+          done
+          q="select count(*) from DB.orders o join DB.customers c on c.id = o.customer_id where o.contact_email = c.email"
+          a=$($M -N -e "${q//DB/orig}"); b=$($M -N -e "${q//DB/safe}"); echo "email joins: $a -> $b"; test "$a" = "$b"
+          echo "--- real mysqldump output"
+          mysqldump --version
+          mysqldump -h 127.0.0.1 -uroot --no-tablespaces orig > /tmp/real-my.sql
+          if $B verify /tmp/real-my.sql > /dev/null; then echo "verify should fail on the original"; exit 1; fi
+          $B run /tmp/real-my.sql --auto -o /tmp/real-my-safe.sql
+          $B verify /tmp/real-my-safe.sql
+          $M safe2 < /tmp/real-my-safe.sql
+          test "$($M -N -e 'select count(*) from safe2.orders')" = "$($M -N -e 'select count(*) from orig.orders')"
+      - name: SQLite
+        run: |
+          set -euo pipefail
+          target/release/dumpveil run examples/shop.sqlite.sql --auto -o /tmp/safe.sqlite.sql
+          target/release/dumpveil verify /tmp/safe.sqlite.sql
+          python3 - <<'PY'
+          import sqlite3
+          def load(p):
+              db = sqlite3.connect(":memory:")
+              db.executescript(open(p, encoding="utf-8").read())
+              return db
+          a, b = load("examples/shop.sqlite.sql"), load("/tmp/safe.sqlite.sql")
+          for t in ["customers", "addresses", "products", "orders", "payments", "support_tickets", "users", "sessions"]:
+              n1 = a.execute(f"select count(*) from {t}").fetchone()[0]
+              n2 = b.execute(f"select count(*) from {t}").fetchone()[0]
+              print(t, n1, "->", n2)
+              assert n1 == n2
+          q = "select count(*) from orders o join customers c on c.id = o.customer_id where o.contact_email = c.email"
+          j1, j2 = a.execute(q).fetchone()[0], b.execute(q).fetchone()[0]
+          print("email joins", j1, "->", j2)
+          assert j1 == j2
+          PY
